@@ -48,12 +48,16 @@ def make_private_event(message):
 
 
 @pytest.fixture(autouse=True)
-def reset_group_list_cooldowns():
+def reset_group_state():
     from nonebot_plugin_game_uid import commands
 
     commands._group_list_cooldowns.clear()
+    commands._group_clear_cooldowns.clear()
+    commands._pending_group_clears.clear()
     yield
     commands._group_list_cooldowns.clear()
+    commands._group_clear_cooldowns.clear()
+    commands._pending_group_clears.clear()
 
 
 @pytest.fixture
@@ -498,3 +502,254 @@ def test_group_list_cooldown_remaining() -> None:
 
     commands._group_list_cooldowns["20001"] = time.monotonic() - commands.GROUP_LIST_COOLDOWN_SECONDS - 1
     assert commands.group_list_cooldown_remaining("20001") == 0
+
+
+def _members(*users):
+    return [{"user_id": uid, "card": f"群名片{uid}", "nickname": f"昵称{uid}"} for uid in users]
+
+
+async def test_group_clear_requires_confirmation(app: App, repository, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_clear
+
+    members = _members(10001, 10002, 10003)
+    monkeypatch.setattr(Bot, "get_group_member_list", AsyncMock(return_value=members), raising=False)
+    await repository.set_uid("10001", "starry", "100123456")
+    await repository.set_uid("10002", "starry", "100654321")
+    await repository.set_uid("10003", "genshin", "100987654")
+
+    async with app.test_matcher(group_uid_clear) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/清空群UID 星布谷地")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear)
+        ctx.should_call_send(
+            event,
+            "将清空本群 2 位成员绑定的星布谷地 UID（会同时影响他们在其他群的展示）。\n"
+            "60 秒内发送 /确认清空群UID 确认，忽略本条消息即取消。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear)
+
+    # 未确认前不能删除
+    assert await repository.get_uid("10001", "starry") == "100123456"
+    assert await repository.get_uid("10002", "starry") == "100654321"
+
+
+async def test_group_clear_confirmed(app: App, repository, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_clear, group_uid_clear_confirm
+
+    members = _members(10001, 10002, 10003)
+    monkeypatch.setattr(Bot, "get_group_member_list", AsyncMock(return_value=members), raising=False)
+    await repository.set_uid("10001", "starry", "100123456")
+    await repository.set_uid("10002", "starry", "100654321")
+    await repository.set_uid("10003", "genshin", "100987654")
+
+    async with app.test_matcher(group_uid_clear) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/清空群UID 星布谷地")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear)
+        ctx.should_call_send(
+            event,
+            "将清空本群 2 位成员绑定的星布谷地 UID（会同时影响他们在其他群的展示）。\n"
+            "60 秒内发送 /确认清空群UID 确认，忽略本条消息即取消。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear)
+
+    async with app.test_matcher(group_uid_clear_confirm) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/确认清空群UID")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear_confirm)
+        ctx.should_call_send(event, "已清空本群 2 位成员的星布谷地 UID。", result=None, bot=bot)
+        ctx.should_finished(group_uid_clear_confirm)
+
+    assert await repository.get_all("10001") == {}
+    assert await repository.get_all("10002") == {}
+    # 其他游戏不受影响
+    assert await repository.get_all("10003") == {"genshin": "100987654"}
+
+
+async def test_group_clear_confirmation_times_out(app: App, repository, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid import commands
+    from nonebot_plugin_game_uid.commands import group_uid_clear, group_uid_clear_confirm
+
+    clock = [1000.0]
+    monkeypatch.setattr(commands, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    members = _members(10001)
+    monkeypatch.setattr(Bot, "get_group_member_list", AsyncMock(return_value=members), raising=False)
+    await repository.set_uid("10001", "starry", "100123456")
+
+    async with app.test_matcher(group_uid_clear) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/清空群UID 星布谷地")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear)
+        ctx.should_call_send(
+            event,
+            "将清空本群 1 位成员绑定的星布谷地 UID（会同时影响他们在其他群的展示）。\n"
+            "60 秒内发送 /确认清空群UID 确认，忽略本条消息即取消。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear)
+
+    clock[0] += commands.GROUP_CLEAR_CONFIRM_TIMEOUT_SECONDS + 1
+
+    async with app.test_matcher(group_uid_clear_confirm) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/确认清空群UID")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear_confirm)
+        ctx.should_call_send(
+            event,
+            "确认已超时（60 秒），请重新发送 /清空群UID <游戏>。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear_confirm)
+
+    assert await repository.get_uid("10001", "starry") == "100123456"
+
+
+async def test_group_clear_confirmation_requires_matching_game(app: App, repository, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_clear, group_uid_clear_confirm
+
+    members = _members(10001)
+    monkeypatch.setattr(Bot, "get_group_member_list", AsyncMock(return_value=members), raising=False)
+    await repository.set_uid("10001", "starry", "100123456")
+
+    async with app.test_matcher(group_uid_clear) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/清空群UID 星布谷地")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear)
+        ctx.should_call_send(
+            event,
+            "将清空本群 1 位成员绑定的星布谷地 UID（会同时影响他们在其他群的展示）。\n"
+            "60 秒内发送 /确认清空群UID 确认，忽略本条消息即取消。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear)
+
+    async with app.test_matcher(group_uid_clear_confirm) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/确认清空群UID 原神")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear_confirm)
+        ctx.should_call_send(
+            event,
+            "待确认的是星布谷地，请发送 /确认清空群UID 或 /确认清空群UID 星布谷地。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear_confirm)
+
+    # 游戏不匹配时保留待确认状态，用户可以用正确的游戏重试
+    assert await repository.get_uid("10001", "starry") == "100123456"
+
+    async with app.test_matcher(group_uid_clear_confirm) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/确认清空群UID 星布谷地")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear_confirm)
+        ctx.should_call_send(event, "已清空本群 1 位成员的星布谷地 UID。", result=None, bot=bot)
+        ctx.should_finished(group_uid_clear_confirm)
+
+    assert await repository.get_uid("10001", "starry") is None
+
+
+async def test_group_clear_without_pending_confirmation(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_clear_confirm
+
+    async with app.test_matcher(group_uid_clear_confirm) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/确认清空群UID")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear_confirm)
+        ctx.should_call_send(
+            event,
+            "没有待确认的清空操作，请先发送 /清空群UID <游戏>。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear_confirm)
+
+
+async def test_group_clear_requires_superuser(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_clear, group_uid_clear_confirm
+
+    for matcher, message in (
+        (group_uid_clear, "/清空群UID 星布谷地"),
+        (group_uid_clear_confirm, "/确认清空群UID"),
+    ):
+        async with app.test_matcher(matcher) as ctx:
+            bot = ctx.create_bot(base=Bot, self_id="10000")
+            event = make_group_event(message, role="admin", user_id=10002)
+            ctx.receive_event(bot, event)
+            ctx.should_not_pass_permission(matcher)
+
+
+async def test_group_clear_rejects_private_chat(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_clear, group_uid_clear_confirm
+
+    for matcher, message in (
+        (group_uid_clear, "/清空群UID 星布谷地"),
+        (group_uid_clear_confirm, "/确认清空群UID"),
+    ):
+        async with app.test_matcher(matcher) as ctx:
+            bot = ctx.create_bot(base=Bot, self_id="10000")
+            event = make_private_event(message)
+            ctx.receive_event(bot, event)
+            ctx.should_pass_rule(matcher)
+            ctx.should_call_send(event, "该命令只能在群聊中使用。", result=None, bot=bot)
+            ctx.should_finished(matcher)
+
+
+async def test_group_clear_reports_empty_group(app: App, repository, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_clear
+
+    monkeypatch.setattr(Bot, "get_group_member_list", AsyncMock(return_value=_members(10001)), raising=False)
+
+    async with app.test_matcher(group_uid_clear) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/清空群UID 原神")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(group_uid_clear)
+        ctx.should_call_send(
+            event,
+            "本群还没有群友绑定原神 UID。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_clear)

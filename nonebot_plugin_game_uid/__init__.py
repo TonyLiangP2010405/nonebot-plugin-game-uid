@@ -11,6 +11,8 @@ __plugin_meta__ = PluginMetadata(
         "/游戏UID [游戏] [@群友]\n"
         "/删除UID <游戏>\n"
         "/清空UID [游戏]\n"
+        "/清空群UID <游戏>（SUPERUSER，需确认）\n"
+        "/确认清空群UID\n"
         "/绑定帮助\n"
         "/群UID <游戏>\n"
         "/设置UID提醒 <间隔> <游戏>\n"

@@ -21,9 +21,16 @@ QUERY_USAGE = "用法：/游戏UID [游戏] [@群友]\n例如：/游戏UID 星�
 DELETE_USAGE = "用法：/删除UID <游戏>\n例如：/删除UID 绝区零"
 CLEAR_USAGE = "用法：/清空UID [游戏]\n不填游戏时清空自己的全部 UID\n例如：/清空UID 或 /清空UID 原神"
 GROUP_LIST_USAGE = "用法：/群UID <游戏>\n例如：/群UID 星布谷地"
+GROUP_CLEAR_USAGE = (
+    "用法：/清空群UID <游戏>\n"
+    "例如：/清空群UID 星布谷地\n"
+    "仅 SUPERUSER 可用，发送后需在 60 秒内发送 /确认清空群UID 确认"
+)
 REMINDER_USAGE = "用法：/设置UID提醒 <间隔> <游戏>\n例如：/设置UID提醒 6小时 原神\n间隔范围：10分钟～30天"
 GROUP_LIST_MAX_CHARS = 1500
 GROUP_LIST_COOLDOWN_SECONDS = 10
+GROUP_CLEAR_COOLDOWN_SECONDS = 10
+GROUP_CLEAR_CONFIRM_TIMEOUT_SECONDS = 60
 BIND_HELP_TEXT = (
     "UID 绑定帮助\n"
     "绑定：/绑定UID <游戏> <UID>\n"
@@ -57,6 +64,20 @@ uid_delete = on_command(
 uid_clear = on_command(
     "清空UID",
     aliases={"清空uid", "清除UID", "清除uid", "一键清除UID", "一键清除uid", "一件清除UID", "一件清除uid"},
+    priority=10,
+    block=True,
+)
+group_uid_clear = on_command(
+    "清空群UID",
+    aliases={"清空群uid", "清除群UID", "清除群uid", "清空群友UID", "清空群友uid"},
+    permission=SUPERUSER,
+    priority=10,
+    block=True,
+)
+group_uid_clear_confirm = on_command(
+    "确认清空群UID",
+    aliases={"确认清空群uid", "确认清除群UID", "确认清除群uid"},
+    permission=SUPERUSER,
     priority=10,
     block=True,
 )
@@ -101,6 +122,9 @@ reminder_status = on_command(
 
 _repository: Optional[UIDRepository] = None
 _group_list_cooldowns: dict[str, float] = {}
+_group_clear_cooldowns: dict[str, float] = {}
+# (group_id, user_id) -> (game_key, 过期的 monotonic 时间)
+_pending_group_clears: dict[tuple[str, str], tuple[str, float]] = {}
 
 
 def get_repository() -> UIDRepository:
@@ -113,16 +137,32 @@ def get_repository() -> UIDRepository:
     return _repository
 
 
-def group_list_cooldown_remaining(group_id: str) -> int:
-    """返回本群 `/群UID` 的剩余冷却秒数，0 表示可以立即使用。"""
+def _cooldown_remaining(store: dict[str, float], key: str, seconds: int) -> int:
+    """返回剩余冷却秒数，0 表示可以立即使用。"""
 
-    last_used = _group_list_cooldowns.get(group_id)
+    last_used = store.get(key)
     if last_used is None:
         return 0
-    remaining = GROUP_LIST_COOLDOWN_SECONDS - (time.monotonic() - last_used)
+    remaining = seconds - (time.monotonic() - last_used)
     if remaining <= 0:
         return 0
     return math.ceil(remaining)
+
+
+def group_list_cooldown_remaining(group_id: str) -> int:
+    """返回本群 `/群UID` 的剩余冷却秒数。"""
+
+    return _cooldown_remaining(_group_list_cooldowns, group_id, GROUP_LIST_COOLDOWN_SECONDS)
+
+
+async def fetch_group_members(bot: Bot, group_id: int) -> Optional[list[dict]]:
+    """获取群成员列表，失败时记录日志并返回 None。"""
+
+    try:
+        return await bot.get_group_member_list(group_id=group_id)
+    except Exception as error:
+        logger.warning(f"[game_uid] 获取群 {group_id} 成员列表失败：{error}")
+        return None
 
 
 def get_mentioned_user(message: Message) -> Optional[str]:
@@ -275,6 +315,90 @@ async def handle_clear(event: MessageEvent, args: Message = CommandArg()) -> Non
     await uid_clear.finish(f"已一键清空你的全部游戏 UID（共 {deleted_count} 项）。")
 
 
+async def _group_member_ids(bot: Bot, group_id: int) -> Optional[list[str]]:
+    members = await fetch_group_members(bot, group_id)
+    if members is None:
+        return None
+    return [str(member.get("user_id", "")) for member in members]
+
+
+@group_uid_clear.handle()
+async def handle_group_uid_clear(bot: Bot, event: MessageEvent, args: Message = CommandArg()) -> None:
+    if not isinstance(event, GroupMessageEvent):
+        await group_uid_clear.finish("该命令只能在群聊中使用。")
+
+    parts = args.extract_plain_text().strip().split()
+    if len(parts) != 1:
+        await group_uid_clear.finish(GROUP_CLEAR_USAGE)
+    game = resolve_game(parts[0])
+    if game is None:
+        await group_uid_clear.finish(f"不支持游戏“{parts[0]}”。\n支持：星布谷地、原神、星铁、绝区零")
+
+    group_id = str(event.group_id)
+    remaining = _cooldown_remaining(_group_clear_cooldowns, group_id, GROUP_CLEAR_COOLDOWN_SECONDS)
+    if remaining:
+        await group_uid_clear.finish(f"操作太频繁，请 {remaining} 秒后再试。")
+    _group_clear_cooldowns[group_id] = time.monotonic()
+
+    user_ids = await _group_member_ids(bot, event.group_id)
+    if user_ids is None:
+        await group_uid_clear.finish("暂时无法获取本群成员列表，请稍后再试。")
+    bindings = await get_repository().get_uids_for_users(user_ids, game.key)
+    if not bindings:
+        await group_uid_clear.finish(f"本群还没有群友绑定{game.name} UID。")
+
+    _pending_group_clears[(group_id, event.get_user_id())] = (
+        game.key,
+        time.monotonic() + GROUP_CLEAR_CONFIRM_TIMEOUT_SECONDS,
+    )
+    await group_uid_clear.finish(
+        f"将清空本群 {len(bindings)} 位成员绑定的{game.name} UID（会同时影响他们在其他群的展示）。\n"
+        f"{GROUP_CLEAR_CONFIRM_TIMEOUT_SECONDS} 秒内发送 /确认清空群UID 确认，忽略本条消息即取消。"
+    )
+
+
+@group_uid_clear_confirm.handle()
+async def handle_group_uid_clear_confirm(bot: Bot, event: MessageEvent, args: Message = CommandArg()) -> None:
+    if not isinstance(event, GroupMessageEvent):
+        await group_uid_clear_confirm.finish("该命令只能在群聊中使用。")
+
+    key = (str(event.group_id), event.get_user_id())
+    pending = _pending_group_clears.get(key)
+    if pending is None:
+        await group_uid_clear_confirm.finish("没有待确认的清空操作，请先发送 /清空群UID <游戏>。")
+
+    game_key, expires_at = pending
+    game = GAME_BY_KEY.get(game_key)
+    if game is None:
+        _pending_group_clears.pop(key, None)
+        await group_uid_clear_confirm.finish("对应的游戏已不再支持，请重新发送 /清空群UID <游戏>。")
+    if time.monotonic() > expires_at:
+        _pending_group_clears.pop(key, None)
+        await group_uid_clear_confirm.finish(
+            f"确认已超时（{GROUP_CLEAR_CONFIRM_TIMEOUT_SECONDS} 秒），请重新发送 /清空群UID <游戏>。"
+        )
+
+    parts = args.extract_plain_text().strip().split()
+    if parts:
+        requested = resolve_game(parts[0])
+        if requested is None or requested.key != game_key:
+            await group_uid_clear_confirm.finish(
+                f"待确认的是{game.name}，请发送 /确认清空群UID 或 /确认清空群UID {game.name}。"
+            )
+
+    _pending_group_clears.pop(key, None)
+    user_ids = await _group_member_ids(bot, event.group_id)
+    if user_ids is None:
+        await group_uid_clear_confirm.finish("暂时无法获取本群成员列表，请稍后再试。")
+    deleted = await get_repository().delete_uids_for_users(user_ids, game_key)
+    if deleted == 0:
+        await group_uid_clear_confirm.finish(f"本群已经没有任何群友绑定{game.name} UID。")
+    logger.warning(
+        f"[game_uid] SUPERUSER {event.get_user_id()} 清空了群 {event.group_id} 的{game.name} UID，共 {deleted} 人"
+    )
+    await group_uid_clear_confirm.finish(f"已清空本群 {deleted} 位成员的{game.name} UID。")
+
+
 @bind_help.handle()
 async def handle_bind_help() -> None:
     await bind_help.finish(BIND_HELP_TEXT)
@@ -298,10 +422,8 @@ async def handle_group_uid_list(bot: Bot, event: MessageEvent, args: Message = C
         await group_uid_list.finish(f"查询太频繁，请 {remaining} 秒后再试。")
     _group_list_cooldowns[group_id] = time.monotonic()
 
-    try:
-        members = await bot.get_group_member_list(group_id=event.group_id)
-    except Exception as error:
-        logger.warning(f"[game_uid] 获取群 {event.group_id} 成员列表失败：{error}")
+    members = await fetch_group_members(bot, event.group_id)
+    if members is None:
         await group_uid_list.finish("暂时无法获取本群成员列表，请稍后再试。")
 
     user_ids = [str(member.get("user_id", "")) for member in members]
@@ -374,6 +496,7 @@ async def handle_help() -> None:
         "/游戏UID [游戏] [@群友] — 查询 UID\n"
         "/删除UID <游戏> — 删除自己的绑定\n"
         "/清空UID [游戏] — 清空自己的指定游戏或全部 UID\n"
+        "/清空群UID <游戏> — SUPERUSER 清空本群群友的指定游戏 UID（需确认）\n"
         "/绑定帮助 — 查看 UID 绑定说明和示例\n"
         "/群UID <游戏> — 按“群名片：UID”查看本群列表\n"
         "/设置UID提醒 <间隔> <游戏> — SUPERUSER 开启定时提醒\n"

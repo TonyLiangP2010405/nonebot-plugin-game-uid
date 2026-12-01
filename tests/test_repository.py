@@ -129,3 +129,22 @@ async def test_repository_migrates_legacy_reminder_table(tmp_path: Path) -> None
     updated = await repository.get_reminder("20001")
     assert updated is not None
     assert updated.next_run_at == 2000 + 60 * 60
+
+
+@pytest.mark.asyncio
+async def test_delete_uids_for_users(tmp_path: Path) -> None:
+    from nonebot_plugin_game_uid.repository import UIDRepository
+
+    repository = UIDRepository(tmp_path / "uid.db")
+    await repository.set_uid("10001", "starry", "100123456")
+    await repository.set_uid("10002", "starry", "100654321")
+    await repository.set_uid("10003", "starry", "100777777")
+    await repository.set_uid("10001", "genshin", "100987654")
+
+    assert await repository.delete_uids_for_users([], "starry") == 0
+    assert await repository.delete_uids_for_users(["10001", "10002"], "starry") == 2
+    assert await repository.get_uid("10001", "starry") is None
+    assert await repository.get_uid("10002", "starry") is None
+    assert await repository.get_uid("10003", "starry") == "100777777"
+    assert await repository.get_uid("10001", "genshin") == "100987654"
+    assert await repository.delete_uids_for_users(["10001", "10002"], "starry") == 0

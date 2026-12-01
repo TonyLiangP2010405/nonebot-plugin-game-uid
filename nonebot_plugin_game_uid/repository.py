@@ -180,6 +180,30 @@ class UIDRepository:
             await db.commit()
         return deleted
 
+    async def delete_uids_for_users(self, platform_user_ids: list[str], game: str) -> int:
+        """批量删除一组用户在指定游戏下的绑定；返回实际删除数量。"""
+
+        await self.initialize()
+        if not platform_user_ids:
+            return 0
+
+        deleted = 0
+        async with self._connect() as db:
+            for start in range(0, len(platform_user_ids), 900):
+                chunk = platform_user_ids[start : start + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = await db.execute(
+                    f"""
+                    DELETE FROM uid_bindings
+                    WHERE game = ? AND platform_user_id IN ({placeholders})
+                    """,  # noqa: S608 - placeholders are generated locally, values remain parameterized
+                    (game, *chunk),
+                )
+                deleted += max(cursor.rowcount, 0)
+                await cursor.close()
+            await db.commit()
+        return deleted
+
     async def set_reminder(
         self,
         group_id: str,
