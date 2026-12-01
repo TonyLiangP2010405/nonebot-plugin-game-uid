@@ -8,6 +8,8 @@ from typing import Optional, Union
 
 import aiosqlite
 
+SQLITE_BUSY_TIMEOUT_SECONDS = 5.0
+
 
 @dataclass(frozen=True)
 class GroupReminder:
@@ -16,6 +18,7 @@ class GroupReminder:
     game: str
     interval_minutes: int
     next_run_at: float
+    retry_count: int = 0
 
 
 class UIDRepository:
@@ -26,6 +29,11 @@ class UIDRepository:
         self._initialized = False
         self._init_lock = asyncio.Lock()
 
+    def _connect(self) -> aiosqlite.Connection:
+        """连接数据库；busy timeout 让并发写入排队而不是立刻报锁。"""
+
+        return aiosqlite.connect(self.db_path, timeout=SQLITE_BUSY_TIMEOUT_SECONDS)
+
     async def initialize(self) -> None:
         if self._initialized:
             return
@@ -34,7 +42,8 @@ class UIDRepository:
             if self._initialized:
                 return
             await asyncio.to_thread(self.db_path.parent.mkdir, parents=True, exist_ok=True)
-            async with aiosqlite.connect(self.db_path) as db:
+            async with self._connect() as db:
+                await db.execute("PRAGMA journal_mode=WAL")
                 await db.execute(
                     """
                     CREATE TABLE IF NOT EXISTS uid_bindings (
@@ -53,18 +62,32 @@ class UIDRepository:
                         bot_id TEXT NOT NULL,
                         game TEXT NOT NULL,
                         interval_minutes INTEGER NOT NULL,
-                        next_run_at REAL NOT NULL
+                        next_run_at REAL NOT NULL,
+                        retry_count INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
+                await self._migrate(db)
                 await db.commit()
             self._initialized = True
+
+    @staticmethod
+    async def _migrate(db: aiosqlite.Connection) -> None:
+        """为旧版本建的表补齐新增列。"""
+
+        cursor = await db.execute("PRAGMA table_info(group_reminders)")
+        columns = {str(row[1]) for row in await cursor.fetchall()}
+        await cursor.close()
+        if "retry_count" not in columns:
+            await db.execute(
+                "ALTER TABLE group_reminders ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"
+            )
 
     async def set_uid(self, platform_user_id: str, game: str, uid: str) -> bool:
         """新增或更新 UID；返回 True 表示替换了旧绑定。"""
 
         await self.initialize()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "SELECT 1 FROM uid_bindings WHERE platform_user_id = ? AND game = ?",
                 (platform_user_id, game),
@@ -86,7 +109,7 @@ class UIDRepository:
 
     async def get_uid(self, platform_user_id: str, game: str) -> Optional[str]:
         await self.initialize()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "SELECT uid FROM uid_bindings WHERE platform_user_id = ? AND game = ?",
                 (platform_user_id, game),
@@ -97,7 +120,7 @@ class UIDRepository:
 
     async def get_all(self, platform_user_id: str) -> dict[str, str]:
         await self.initialize()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "SELECT game, uid FROM uid_bindings WHERE platform_user_id = ?",
                 (platform_user_id,),
@@ -114,7 +137,7 @@ class UIDRepository:
             return {}
 
         result: dict[str, str] = {}
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             for start in range(0, len(platform_user_ids), 900):
                 chunk = platform_user_ids[start : start + 900]
                 placeholders = ",".join("?" for _ in chunk)
@@ -133,7 +156,7 @@ class UIDRepository:
 
     async def delete_uid(self, platform_user_id: str, game: str) -> bool:
         await self.initialize()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "DELETE FROM uid_bindings WHERE platform_user_id = ? AND game = ?",
                 (platform_user_id, game),
@@ -147,7 +170,7 @@ class UIDRepository:
         """删除用户的全部 UID；返回实际删除数量。"""
 
         await self.initialize()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 "DELETE FROM uid_bindings WHERE platform_user_id = ?",
                 (platform_user_id,),
@@ -168,7 +191,7 @@ class UIDRepository:
     ) -> None:
         await self.initialize()
         current_time = time.time() if now is None else now
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 """
                 INSERT INTO group_reminders (group_id, bot_id, game, interval_minutes, next_run_at)
@@ -185,10 +208,10 @@ class UIDRepository:
 
     async def get_reminder(self, group_id: str) -> Optional[GroupReminder]:
         await self.initialize()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
-                SELECT group_id, bot_id, game, interval_minutes, next_run_at
+                SELECT group_id, bot_id, game, interval_minutes, next_run_at, retry_count
                 FROM group_reminders
                 WHERE group_id = ?
                 """,
@@ -201,10 +224,10 @@ class UIDRepository:
     async def get_due_reminders(self, *, now: Optional[float] = None) -> list[GroupReminder]:
         await self.initialize()
         current_time = time.time() if now is None else now
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute(
                 """
-                SELECT group_id, bot_id, game, interval_minutes, next_run_at
+                SELECT group_id, bot_id, game, interval_minutes, next_run_at, retry_count
                 FROM group_reminders
                 WHERE next_run_at <= ?
                 ORDER BY next_run_at
@@ -218,20 +241,42 @@ class UIDRepository:
     async def mark_reminder_sent(self, group_id: str, *, now: Optional[float] = None) -> None:
         await self.initialize()
         current_time = time.time() if now is None else now
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             await db.execute(
                 """
                 UPDATE group_reminders
-                SET next_run_at = ? + interval_minutes * 60
+                SET next_run_at = ? + interval_minutes * 60,
+                    retry_count = 0
                 WHERE group_id = ?
                 """,
                 (current_time, group_id),
             )
             await db.commit()
 
+    async def update_reminder_attempt(
+        self,
+        group_id: str,
+        *,
+        next_run_at: float,
+        retry_count: int,
+    ) -> None:
+        """记录一次发送失败后的重试状态。"""
+
+        await self.initialize()
+        async with self._connect() as db:
+            await db.execute(
+                """
+                UPDATE group_reminders
+                SET next_run_at = ?, retry_count = ?
+                WHERE group_id = ?
+                """,
+                (next_run_at, retry_count, group_id),
+            )
+            await db.commit()
+
     async def delete_reminder(self, group_id: str) -> bool:
         await self.initialize()
-        async with aiosqlite.connect(self.db_path) as db:
+        async with self._connect() as db:
             cursor = await db.execute("DELETE FROM group_reminders WHERE group_id = ?", (group_id,))
             deleted = cursor.rowcount > 0
             await cursor.close()

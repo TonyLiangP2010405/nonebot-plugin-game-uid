@@ -80,3 +80,109 @@ async def test_dispatch_due_reminders(repository, monkeypatch) -> None:
         ),
     )
     assert await reminders.dispatch_due_reminders(now=1601) == 0
+
+
+def test_retry_delay_minutes() -> None:
+    from nonebot_plugin_game_uid.reminders import retry_delay_minutes
+
+    assert retry_delay_minutes(10, 1) == 2
+    assert retry_delay_minutes(10, 2) == 4
+    assert retry_delay_minutes(10, 3) == 8
+    assert retry_delay_minutes(10, 4) == 10
+    assert retry_delay_minutes(60, 6) == 60
+    assert retry_delay_minutes(10, 100) == 10
+
+
+def test_build_reminder_message_tolerates_removed_game() -> None:
+    from nonebot_plugin_game_uid.reminders import build_reminder_message
+
+    message = build_reminder_message("removed_game")
+
+    assert "removed_game" in message
+    assert "/群UID removed_game" in message
+
+
+async def test_dispatch_offline_bot_backs_off(repository, monkeypatch) -> None:
+    from nonebot_plugin_game_uid import reminders
+
+    monkeypatch.setattr(reminders, "get_bots", lambda: {})
+    await repository.set_reminder("20001", "99999", "genshin", 10, now=1000)
+
+    assert await reminders.dispatch_due_reminders(now=5000) == 0
+    reminder = await repository.get_reminder("20001")
+    assert reminder is not None
+    assert reminder.retry_count == 1
+    assert reminder.next_run_at == 5000 + 2 * 60
+
+    # 退避期间不再每一分钟重试
+    assert await reminders.dispatch_due_reminders(now=5000 + 60) == 0
+
+
+async def test_dispatch_backoff_then_falls_back_to_interval(repository, monkeypatch) -> None:
+    from nonebot_plugin_game_uid import reminders
+
+    bot = AsyncMock()
+    bot.call_api.side_effect = RuntimeError("bot was kicked")
+    monkeypatch.setattr(reminders, "get_bots", lambda: {"10000": bot})
+    await repository.set_reminder("20001", "10000", "genshin", 10, now=1000)
+
+    now = 5000.0
+    delays: list[int] = []
+    for _ in range(reminders.MAX_REMINDER_RETRIES + 1):
+        assert await reminders.dispatch_due_reminders(now=now) == 0
+        reminder = await repository.get_reminder("20001")
+        assert reminder is not None
+        delays.append(int((reminder.next_run_at - now) // 60))
+        now = reminder.next_run_at
+
+    assert delays == [2, 4, 8, 10, 10, 10]
+    reminder = await repository.get_reminder("20001")
+    assert reminder is not None
+    assert reminder.retry_count == reminders.MAX_REMINDER_RETRIES
+
+
+async def test_dispatch_tolerates_removed_game(repository, monkeypatch) -> None:
+    from nonebot_plugin_game_uid import reminders
+
+    bot = AsyncMock()
+    monkeypatch.setattr(reminders, "get_bots", lambda: {"10000": bot})
+    await repository.set_reminder("20001", "10000", "removed_game", 60, now=1000)
+
+    assert await reminders.dispatch_due_reminders(now=1000 + 60 * 60) == 1
+    message = bot.call_api.await_args.kwargs["message"]
+    assert "removed_game" in message
+
+
+async def test_dispatch_uses_normal_interval_after_backoff(repository, monkeypatch) -> None:
+    from nonebot_plugin_game_uid import reminders
+
+    bot = AsyncMock()
+    bot.call_api.side_effect = RuntimeError("bot was kicked")
+    monkeypatch.setattr(reminders, "get_bots", lambda: {"10000": bot})
+    await repository.set_reminder("20001", "10000", "genshin", 60, now=1000)
+
+    now = 5000.0
+    delays: list[int] = []
+    for _ in range(reminders.MAX_REMINDER_RETRIES + 2):
+        assert await reminders.dispatch_due_reminders(now=now) == 0
+        reminder = await repository.get_reminder("20001")
+        assert reminder is not None
+        delays.append(int((reminder.next_run_at - now) // 60))
+        now = reminder.next_run_at
+
+    assert delays == [2, 4, 8, 16, 32, 60, 60]
+
+
+async def test_dispatch_success_resets_failures(repository, monkeypatch) -> None:
+    from nonebot_plugin_game_uid import reminders
+
+    bot = AsyncMock()
+    monkeypatch.setattr(reminders, "get_bots", lambda: {"10000": bot})
+    await repository.set_reminder("20001", "10000", "genshin", 60, now=1000)
+    await repository.update_reminder_attempt("20001", next_run_at=5000, retry_count=3)
+
+    assert await reminders.dispatch_due_reminders(now=5000) == 1
+    reminder = await repository.get_reminder("20001")
+    assert reminder is not None
+    assert reminder.retry_count == 0
+    assert reminder.next_run_at == 5000 + 60 * 60

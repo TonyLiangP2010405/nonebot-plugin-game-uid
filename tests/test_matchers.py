@@ -1,4 +1,6 @@
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from nonebug import App
@@ -43,6 +45,15 @@ def make_private_event(message):
         font=0,
         sender=Sender(user_id=10001, nickname="测试用户"),
     )
+
+
+@pytest.fixture(autouse=True)
+def reset_group_list_cooldowns():
+    from nonebot_plugin_game_uid import commands
+
+    commands._group_list_cooldowns.clear()
+    yield
+    commands._group_list_cooldowns.clear()
 
 
 @pytest.fixture
@@ -270,3 +281,220 @@ async def test_set_reminder_rejects_non_superuser_admin(app: App, repository) ->
         ctx.receive_event(bot, event)
         ctx.should_not_pass_permission(reminder_set)
     assert await repository.get_reminder("20001") is None
+
+
+async def test_query_mentioned_user(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot, Message, MessageSegment
+
+    from nonebot_plugin_game_uid.commands import uid_query
+
+    await repository.set_uid("10002", "starrail", "200123456")
+    async with app.test_matcher(uid_query) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event(
+            Message([MessageSegment.text("/游戏UID 星铁 "), MessageSegment.at("10002")])
+        )
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(uid_query)
+        ctx.should_call_send(
+            event,
+            Message(
+                [
+                    MessageSegment.at("10002"),
+                    MessageSegment.text(" 的 UID：\n崩坏：星穹铁道：200123456"),
+                ]
+            ),
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(uid_query)
+
+
+async def test_query_all_uids_without_argument(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import uid_query
+
+    await repository.set_uid("10001", "genshin", "100123456")
+    await repository.set_uid("10001", "zzz", "100987654")
+    async with app.test_matcher(uid_query) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/游戏UID")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(uid_query)
+        ctx.should_call_send(
+            event,
+            "你的 UID：\n原神：100123456\n绝区零：100987654",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(uid_query)
+
+
+async def test_reminder_status_shows_settings(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import reminder_status
+
+    await repository.set_reminder("20001", "10000", "genshin", 60, now=1000)
+    async with app.test_matcher(reminder_status) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/UID提醒状态")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(reminder_status)
+        ctx.should_call_send(
+            event,
+            "本群 UID 提醒：已开启\n游戏：原神\n间隔：1小时",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(reminder_status)
+
+
+async def test_reminder_status_without_settings(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import reminder_status
+
+    async with app.test_matcher(reminder_status) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/UID提醒状态")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(reminder_status)
+        ctx.should_call_send(event, "本群尚未开启 UID 定时提醒。", result=None, bot=bot)
+        ctx.should_finished(reminder_status)
+
+
+async def test_reminder_status_tolerates_removed_game(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import reminder_status
+
+    await repository.set_reminder("20001", "10000", "removed_game", 60, now=1000)
+    async with app.test_matcher(reminder_status) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/UID提醒状态")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(reminder_status)
+        ctx.should_call_send(
+            event,
+            "本群 UID 提醒：已开启\n游戏：removed_game\n间隔：1小时",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(reminder_status)
+
+
+async def test_reminder_status_reports_failures(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import reminder_status
+
+    await repository.set_reminder("20001", "10000", "genshin", 60, now=1000)
+    await repository.update_reminder_attempt("20001", next_run_at=5000, retry_count=3)
+    async with app.test_matcher(reminder_status) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/UID提醒状态")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(reminder_status)
+        ctx.should_call_send(
+            event,
+            "本群 UID 提醒：已开启\n游戏：原神\n间隔：1小时\n"
+            "最近发送失败 3 次，将自动重试。",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(reminder_status)
+
+
+async def test_reminder_close(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import reminder_close
+
+    await repository.set_reminder("20001", "10000", "genshin", 60, now=1000)
+    async with app.test_matcher(reminder_close) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/关闭UID提醒")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(reminder_close)
+        ctx.should_call_send(event, "已关闭本群 UID 定时提醒。", result=None, bot=bot)
+        ctx.should_finished(reminder_close)
+
+    assert await repository.get_reminder("20001") is None
+
+    async with app.test_matcher(reminder_close) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/关闭UID提醒")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_permission(reminder_close)
+        ctx.should_call_send(event, "本群尚未开启 UID 定时提醒。", result=None, bot=bot)
+        ctx.should_finished(reminder_close)
+
+
+async def test_group_commands_reject_private_chat(app: App, repository) -> None:
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid.commands import group_uid_list, reminder_close, reminder_set, reminder_status
+
+    for matcher, message in (
+        (group_uid_list, "/群UID 原神"),
+        (reminder_set, "/设置UID提醒 6小时 原神"),
+        (reminder_close, "/关闭UID提醒"),
+        (reminder_status, "/UID提醒状态"),
+    ):
+        async with app.test_matcher(matcher) as ctx:
+            bot = ctx.create_bot(base=Bot, self_id="10000")
+            event = make_private_event(message)
+            ctx.receive_event(bot, event)
+            ctx.should_pass_rule(matcher)
+            ctx.should_call_send(event, "该命令只能在群聊中使用。", result=None, bot=bot)
+            ctx.should_finished(matcher)
+
+
+async def test_group_uid_list_rate_limited(app: App, repository, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid import commands
+    from nonebot_plugin_game_uid.commands import group_uid_list
+
+    monkeypatch.setattr(commands, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    members = [{"user_id": 10001, "card": "旅行者", "nickname": "昵称一"}]
+    monkeypatch.setattr(Bot, "get_group_member_list", AsyncMock(return_value=members), raising=False)
+    await repository.set_uid("10001", "genshin", "100123456")
+
+    async with app.test_matcher(group_uid_list) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/群UID 原神")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(group_uid_list)
+        ctx.should_call_send(
+            event,
+            "本群原神 UID 列表（1人）：\n旅行者：100123456",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_list)
+
+    async with app.test_matcher(group_uid_list) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/群UID 原神")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(group_uid_list)
+        ctx.should_call_send(event, "查询太频繁，请 10 秒后再试。", result=None, bot=bot)
+        ctx.should_finished(group_uid_list)
+
+
+def test_group_list_cooldown_remaining() -> None:
+    from nonebot_plugin_game_uid import commands
+
+    assert commands.group_list_cooldown_remaining("20001") == 0
+
+    commands._group_list_cooldowns["20001"] = time.monotonic()
+    remaining = commands.group_list_cooldown_remaining("20001")
+    assert 1 <= remaining <= commands.GROUP_LIST_COOLDOWN_SECONDS
+
+    commands._group_list_cooldowns["20001"] = time.monotonic() - commands.GROUP_LIST_COOLDOWN_SECONDS - 1
+    assert commands.group_list_cooldown_remaining("20001") == 0

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -20,6 +22,8 @@ DELETE_USAGE = "用法：/删除UID <游戏>\n例如：/删除UID 绝区零"
 CLEAR_USAGE = "用法：/清空UID [游戏]\n不填游戏时清空自己的全部 UID\n例如：/清空UID 或 /清空UID 原神"
 GROUP_LIST_USAGE = "用法：/群UID <游戏>\n例如：/群UID 星布谷地"
 REMINDER_USAGE = "用法：/设置UID提醒 <间隔> <游戏>\n例如：/设置UID提醒 6小时 原神\n间隔范围：10分钟～30天"
+GROUP_LIST_MAX_CHARS = 1500
+GROUP_LIST_COOLDOWN_SECONDS = 10
 BIND_HELP_TEXT = (
     "UID 绑定帮助\n"
     "绑定：/绑定UID <游戏> <UID>\n"
@@ -96,18 +100,29 @@ reminder_status = on_command(
 )
 
 _repository: Optional[UIDRepository] = None
-_repository_path: Optional[Path] = None
+_group_list_cooldowns: dict[str, float] = {}
 
 
 def get_repository() -> UIDRepository:
-    global _repository, _repository_path
+    global _repository
 
-    configured_path = get_plugin_config(Config).game_uid_db_path
-    path = Path(configured_path).expanduser() if configured_path else localstore.get_plugin_data_file("uid.db")
-    if _repository is None or _repository_path != path:
+    if _repository is None:
+        configured_path = get_plugin_config(Config).game_uid_db_path
+        path = Path(configured_path).expanduser() if configured_path else localstore.get_plugin_data_file("uid.db")
         _repository = UIDRepository(path)
-        _repository_path = path
     return _repository
+
+
+def group_list_cooldown_remaining(group_id: str) -> int:
+    """返回本群 `/群UID` 的剩余冷却秒数，0 表示可以立即使用。"""
+
+    last_used = _group_list_cooldowns.get(group_id)
+    if last_used is None:
+        return 0
+    remaining = GROUP_LIST_COOLDOWN_SECONDS - (time.monotonic() - last_used)
+    if remaining <= 0:
+        return 0
+    return math.ceil(remaining)
 
 
 def get_mentioned_user(message: Message) -> Optional[str]:
@@ -150,6 +165,7 @@ def format_group_uid_list(
     bindings: dict[str, str],
     *,
     limit: int,
+    max_chars: int = GROUP_LIST_MAX_CHARS,
 ) -> str:
     lines: list[str] = []
     for member in members:
@@ -162,10 +178,24 @@ def format_group_uid_list(
 
     if not lines:
         return f"本群还没有群友绑定{game.name} UID。"
-    shown = lines[:limit]
     header = f"本群{game.name} UID 列表（{len(lines)}人）："
-    if len(lines) > limit:
-        shown.append(f"……另有 {len(lines) - limit} 人未显示，请提高 game_uid_list_limit 配置。")
+
+    shown: list[str] = []
+    used_chars = len(header)
+    for line in lines[:limit]:
+        cost = len(line) + 1
+        # 至少保留一行，避免超长群名片把整条消息吞掉
+        if shown and used_chars + cost > max_chars:
+            break
+        shown.append(line)
+        used_chars += cost
+
+    hidden = len(lines) - len(shown)
+    if hidden:
+        if len(lines) > limit:
+            shown.append(f"……另有 {hidden} 人未显示，请提高 game_uid_list_limit 配置。")
+        else:
+            shown.append(f"……另有 {hidden} 人未显示（消息长度限制）。")
     return "\n".join([header, *shown])
 
 
@@ -262,6 +292,12 @@ async def handle_group_uid_list(bot: Bot, event: MessageEvent, args: Message = C
     if game is None:
         await group_uid_list.finish(f"不支持游戏“{parts[0]}”。\n支持：星布谷地、原神、星铁、绝区零")
 
+    group_id = str(event.group_id)
+    remaining = group_list_cooldown_remaining(group_id)
+    if remaining:
+        await group_uid_list.finish(f"查询太频繁，请 {remaining} 秒后再试。")
+    _group_list_cooldowns[group_id] = time.monotonic()
+
     try:
         members = await bot.get_group_member_list(group_id=event.group_id)
     except Exception as error:
@@ -318,10 +354,16 @@ async def handle_reminder_status(event: MessageEvent) -> None:
     reminder = await get_repository().get_reminder(str(event.group_id))
     if reminder is None:
         await reminder_status.finish("本群尚未开启 UID 定时提醒。")
-    game = GAME_BY_KEY[reminder.game]
-    await reminder_status.finish(
-        f"本群 UID 提醒：已开启\n游戏：{game.name}\n间隔：{format_duration(reminder.interval_minutes)}"
-    )
+    game = GAME_BY_KEY.get(reminder.game)
+    game_name = game.name if game else reminder.game
+    lines = [
+        "本群 UID 提醒：已开启",
+        f"游戏：{game_name}",
+        f"间隔：{format_duration(reminder.interval_minutes)}",
+    ]
+    if reminder.retry_count:
+        lines.append(f"最近发送失败 {reminder.retry_count} 次，将自动重试。")
+    await reminder_status.finish("\n".join(lines))
 
 
 @uid_help.handle()

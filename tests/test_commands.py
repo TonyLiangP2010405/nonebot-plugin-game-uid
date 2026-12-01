@@ -68,3 +68,36 @@ def test_format_group_uid_list_empty() -> None:
     game = resolve_game("星布谷地")
     assert game is not None
     assert format_group_uid_list(game, [], {}, limit=100) == "本群还没有群友绑定星布谷地 UID。"
+
+
+def test_format_group_uid_list_truncates_by_char_budget() -> None:
+    from nonebot_plugin_game_uid.commands import format_group_uid_list
+    from nonebot_plugin_game_uid.games import resolve_game
+
+    game = resolve_game("原神")
+    assert game is not None
+    members = [{"user_id": i, "card": "很长的群名片" * 5} for i in range(1, 31)]
+    bindings = {str(i): "100123456" for i in range(1, 31)}
+
+    output = format_group_uid_list(game, members, bindings, limit=100, max_chars=200)
+    lines = output.splitlines()
+
+    assert lines[0] == "本群原神 UID 列表（30人）："
+    assert lines[-1].startswith("……另有 ")
+    assert "（消息长度限制）" in lines[-1]
+    hidden = int(lines[-1].split("另有 ")[1].split(" 人未显示")[0])
+    assert hidden == 30 - (len(lines) - 2)
+
+
+def test_format_group_uid_list_truncates_by_limit() -> None:
+    from nonebot_plugin_game_uid.commands import format_group_uid_list
+    from nonebot_plugin_game_uid.games import resolve_game
+
+    game = resolve_game("原神")
+    assert game is not None
+    members = [{"user_id": 1, "card": "A"}, {"user_id": 2, "card": "B"}]
+    bindings = {"1": "100123456", "2": "100654321"}
+
+    output = format_group_uid_list(game, members, bindings, limit=1)
+
+    assert output.endswith("……另有 1 人未显示，请提高 game_uid_list_limit 配置。")
