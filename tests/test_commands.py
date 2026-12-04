@@ -42,8 +42,8 @@ def test_format_bindings() -> None:
     assert format_bindings({}, resolve_game("原神")) == "尚未绑定原神 UID。"
 
 
-def test_format_group_uid_list_prefers_group_card() -> None:
-    from nonebot_plugin_game_uid.commands import format_group_uid_list
+def test_split_group_uid_list_prefers_group_card() -> None:
+    from nonebot_plugin_game_uid.commands import split_group_uid_list
     from nonebot_plugin_game_uid.games import resolve_game
 
     game = resolve_game("原神")
@@ -53,51 +53,57 @@ def test_format_group_uid_list_prefers_group_card() -> None:
         {"user_id": 10002, "card": "", "nickname": "昵称B"},
         {"user_id": 10003, "card": "未绑定", "nickname": "未绑定"},
     ]
-    assert format_group_uid_list(
+    assert split_group_uid_list(
         game,
         members,
         {"10001": "100123456", "10002": "100654321"},
-        limit=100,
-    ) == "本群原神 UID 列表（2人）：\n群名片A：100123456\n昵称B：100654321"
+    ) == ["本群原神 UID 列表（2人）：\n群名片A：100123456\n昵称B：100654321"]
 
 
-def test_format_group_uid_list_empty() -> None:
-    from nonebot_plugin_game_uid.commands import format_group_uid_list
+def test_split_group_uid_list_empty() -> None:
+    from nonebot_plugin_game_uid.commands import split_group_uid_list
     from nonebot_plugin_game_uid.games import resolve_game
 
     game = resolve_game("星布谷地")
     assert game is not None
-    assert format_group_uid_list(game, [], {}, limit=100) == "本群还没有群友绑定星布谷地 UID。"
+    assert split_group_uid_list(game, [], {}) == ["本群还没有群友绑定星布谷地 UID。"]
 
 
-def test_format_group_uid_list_truncates_by_char_budget() -> None:
-    from nonebot_plugin_game_uid.commands import format_group_uid_list
+def test_split_group_uid_list_splits_long_lists_across_messages() -> None:
+    from nonebot_plugin_game_uid.commands import split_group_uid_list
     from nonebot_plugin_game_uid.games import resolve_game
 
     game = resolve_game("原神")
     assert game is not None
-    members = [{"user_id": i, "card": "很长的群名片" * 5} for i in range(1, 31)]
+    members = [{"user_id": i, "card": f"群名片{i:02d}"} for i in range(1, 31)]
+    bindings = {str(i): "100123456" for i in range(1, 31)}
+    entries = [f"群名片{i:02d}：100123456" for i in range(1, 31)]
+
+    messages = split_group_uid_list(game, members, bindings, max_chars=200, max_messages=100)
+
+    assert len(messages) > 1
+    assert messages[0].startswith("本群原神 UID 列表（30人）：")
+    assert all(len(message) <= 200 for message in messages)
+    assert all(message.startswith("本群原神 UID 列表（续）：") for message in messages[1:])
+
+    # 所有人都要出现，且只出现一次
+    shown = [line for message in messages for line in message.splitlines()[1:]]
+    assert shown == entries
+
+
+def test_split_group_uid_list_respects_max_messages() -> None:
+    from nonebot_plugin_game_uid.commands import split_group_uid_list
+    from nonebot_plugin_game_uid.games import resolve_game
+
+    game = resolve_game("原神")
+    assert game is not None
+    members = [{"user_id": i, "card": f"群名片{i:02d}"} for i in range(1, 31)]
     bindings = {str(i): "100123456" for i in range(1, 31)}
 
-    output = format_group_uid_list(game, members, bindings, limit=100, max_chars=200)
-    lines = output.splitlines()
+    messages = split_group_uid_list(game, members, bindings, max_chars=200, max_messages=1)
 
-    assert lines[0] == "本群原神 UID 列表（30人）："
-    assert lines[-1].startswith("……另有 ")
-    assert "（消息长度限制）" in lines[-1]
+    assert len(messages) == 1
+    lines = messages[0].splitlines()
     hidden = int(lines[-1].split("另有 ")[1].split(" 人未显示")[0])
+    assert lines[-1].endswith("请调大 game_uid_list_max_messages 配置。")
     assert hidden == 30 - (len(lines) - 2)
-
-
-def test_format_group_uid_list_truncates_by_limit() -> None:
-    from nonebot_plugin_game_uid.commands import format_group_uid_list
-    from nonebot_plugin_game_uid.games import resolve_game
-
-    game = resolve_game("原神")
-    assert game is not None
-    members = [{"user_id": 1, "card": "A"}, {"user_id": 2, "card": "B"}]
-    bindings = {"1": "100123456", "2": "100654321"}
-
-    output = format_group_uid_list(game, members, bindings, limit=1)
-
-    assert output.endswith("……另有 1 人未显示，请提高 game_uid_list_limit 配置。")

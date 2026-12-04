@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from pathlib import Path
@@ -28,6 +29,8 @@ GROUP_CLEAR_USAGE = (
 )
 REMINDER_USAGE = "用法：/设置UID提醒 <间隔> <游戏>\n例如：/设置UID提醒 6小时 原神\n间隔范围：10分钟～30天"
 GROUP_LIST_MAX_CHARS = 1500
+GROUP_LIST_MAX_MESSAGES = 10
+GROUP_LIST_PAGE_INTERVAL_SECONDS = 0.5
 GROUP_LIST_COOLDOWN_SECONDS = 10
 GROUP_CLEAR_COOLDOWN_SECONDS = 10
 GROUP_CLEAR_CONFIRM_TIMEOUT_SECONDS = 60
@@ -199,14 +202,16 @@ def format_bindings(bindings: dict[str, str], game: Optional[Game] = None) -> st
     return "\n".join(lines) if lines else "尚未绑定任何游戏 UID。"
 
 
-def format_group_uid_list(
+def split_group_uid_list(
     game: Game,
     members: list[dict],
     bindings: dict[str, str],
     *,
-    limit: int,
     max_chars: int = GROUP_LIST_MAX_CHARS,
-) -> str:
+    max_messages: int = GROUP_LIST_MAX_MESSAGES,
+) -> list[str]:
+    """按“群名片：UID”整理列表，并按单条消息的字符上限拆成多条消息。"""
+
     lines: list[str] = []
     for member in members:
         user_id = str(member.get("user_id", ""))
@@ -217,26 +222,38 @@ def format_group_uid_list(
         lines.append(f"{group_card}：{uid}")
 
     if not lines:
-        return f"本群还没有群友绑定{game.name} UID。"
-    header = f"本群{game.name} UID 列表（{len(lines)}人）："
+        return [f"本群还没有群友绑定{game.name} UID。"]
 
-    shown: list[str] = []
-    used_chars = len(header)
-    for line in lines[:limit]:
+    total = len(lines)
+    first_header = f"本群{game.name} UID 列表（{total}人）："
+    rest_header = f"本群{game.name} UID 列表（续）："
+    max_chars = max(1, max_chars)
+    max_messages = max(1, max_messages)
+
+    pages: list[list[str]] = []
+    current: list[str] = []
+    used_chars = len(first_header)
+    for line in lines:
         cost = len(line) + 1
         # 至少保留一行，避免超长群名片把整条消息吞掉
-        if shown and used_chars + cost > max_chars:
-            break
-        shown.append(line)
+        if current and used_chars + cost > max_chars:
+            pages.append(current)
+            current = []
+            used_chars = len(rest_header)
+        current.append(line)
         used_chars += cost
+    pages.append(current)
 
-    hidden = len(lines) - len(shown)
-    if hidden:
-        if len(lines) > limit:
-            shown.append(f"……另有 {hidden} 人未显示，请提高 game_uid_list_limit 配置。")
-        else:
-            shown.append(f"……另有 {hidden} 人未显示（消息长度限制）。")
-    return "\n".join([header, *shown])
+    if len(pages) > max_messages:
+        pages = pages[:max_messages]
+        shown = sum(len(page) for page in pages)
+        pages[-1].append(f"……另有 {total - shown} 人未显示，请调大 game_uid_list_max_messages 配置。")
+
+    messages: list[str] = []
+    for index, page in enumerate(pages):
+        header = first_header if index == 0 else rest_header
+        messages.append("\n".join([header, *page]))
+    return messages
 
 
 @uid_bind.handle()
@@ -428,8 +445,18 @@ async def handle_group_uid_list(bot: Bot, event: MessageEvent, args: Message = C
 
     user_ids = [str(member.get("user_id", "")) for member in members]
     bindings = await get_repository().get_uids_for_users(user_ids, game.key)
-    limit = max(1, get_plugin_config(Config).game_uid_list_limit)
-    await group_uid_list.finish(format_group_uid_list(game, members, bindings, limit=limit))
+    settings = get_plugin_config(Config)
+    messages = split_group_uid_list(
+        game,
+        members,
+        bindings,
+        max_chars=max(1, settings.game_uid_list_max_chars),
+        max_messages=max(1, settings.game_uid_list_max_messages),
+    )
+    for message in messages[:-1]:
+        await group_uid_list.send(message)
+        await asyncio.sleep(GROUP_LIST_PAGE_INTERVAL_SECONDS)
+    await group_uid_list.finish(messages[-1])
 
 
 @reminder_set.handle()

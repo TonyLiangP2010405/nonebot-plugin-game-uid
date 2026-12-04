@@ -236,6 +236,47 @@ async def test_group_uid_list_uses_group_cards(app: App, repository, monkeypatch
         ctx.should_finished(group_uid_list)
 
 
+async def test_group_uid_list_splits_into_multiple_messages(app: App, repository, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.onebot.v11 import Bot
+
+    from nonebot_plugin_game_uid import commands
+    from nonebot_plugin_game_uid.commands import group_uid_list
+
+    members = [{"user_id": 10000 + i, "card": f"群友{i}", "nickname": f"昵称{i}"} for i in range(1, 8)]
+    monkeypatch.setattr(Bot, "get_group_member_list", AsyncMock(return_value=members), raising=False)
+    monkeypatch.setattr(commands, "GROUP_LIST_PAGE_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr(
+        commands,
+        "get_plugin_config",
+        lambda _model: SimpleNamespace(game_uid_list_max_chars=100, game_uid_list_max_messages=10),
+    )
+    for i in range(1, 8):
+        await repository.set_uid(str(10000 + i), "genshin", "100123456")
+
+    async with app.test_matcher(group_uid_list) as ctx:
+        bot = ctx.create_bot(base=Bot, self_id="10000")
+        event = make_group_event("/群UID 原神")
+        ctx.receive_event(bot, event)
+        ctx.should_pass_rule(group_uid_list)
+        ctx.should_call_send(
+            event,
+            "本群原神 UID 列表（7人）：\n"
+            "群友1：100123456\n群友2：100123456\n群友3：100123456\n群友4：100123456\n群友5：100123456\n"
+            "群友6：100123456",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_call_send(
+            event,
+            "本群原神 UID 列表（续）：\n群友7：100123456",
+            result=None,
+            bot=bot,
+        )
+        ctx.should_finished(group_uid_list)
+
+
 async def test_set_reminder_as_superuser(app: App, repository) -> None:
     from nonebot.adapters.onebot.v11 import Bot
 
